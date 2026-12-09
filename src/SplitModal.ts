@@ -237,6 +237,10 @@ export class SplitModal extends Modal {
       pngBackground: this.options.pngBackground,
       pngScale: this.options.pngScale,
       onThemeChange: this.options.onThemeChange,
+      onInternalLink: (linkText, newLeaf) => {
+        if (this.textarea.value === this.options.initialCode) this.close();
+        void this.app.workspace.openLinkText(linkText, this.options.sourcePath, newLeaf);
+      },
       getSourceCode: async () => this.textarea?.value ?? '',
       readOnly: true,
     });

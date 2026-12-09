@@ -478,6 +478,9 @@ export default class MermaidCanvasPlugin extends Plugin {
             const anchor = cvRef?.getWrapper() ?? target;
             void this.openEditForElement(anchor, sourcePath);
           },
+          onInternalLink: (linkText, newLeaf) => {
+            void this.app.workspace.openLinkText(linkText, sourcePath, newLeaf);
+          },
           getSourceCode: () => this.resolveSourceCodeForElement(cvRef?.getWrapper() ?? target, sourcePath),
           getScroll: () => this.findViewForElement(cvRef?.getWrapper() ?? target)?.currentMode.getScroll(),
           restoreScroll: (scroll) => this.findViewForElement(cvRef?.getWrapper() ?? target)?.currentMode.applyScroll(scroll),

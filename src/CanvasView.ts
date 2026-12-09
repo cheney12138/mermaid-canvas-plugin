@@ -1,4 +1,5 @@
-import { App, Menu, setIcon, MarkdownRenderer, Component } from 'obsidian';
+import { App, Menu, setIcon, MarkdownRenderer, Component, Keymap } from 'obsidian';
+import type { PaneType } from 'obsidian';
 import { CLASSES, CANVAS_DEFAULTS } from './constants';
 import type { DoubleClickAction, PngBackgroundMode, PngExportScale } from './settings';
 import {
@@ -22,6 +23,7 @@ export interface CanvasOptions {
   onThemeChange?: (theme: CanvasThemeId) => void;
   onEdit?: () => void;
   onDelete?: () => void;
+  onInternalLink?: (linkText: string, newLeaf?: PaneType | boolean) => void;
   getSourceCode?: () => Promise<string>;
   readOnly?: boolean;
   // Editor/reading-view scroll position, so entering/exiting fullscreen doesn't
@@ -64,6 +66,8 @@ export class CanvasView {
 
   // Drag state (document listeners are attached only while dragging)
   private dragging = false;
+  private dragMoved = false;
+  private suppressClick = false;
   private dragDoc: Document | null = null;
   private dragStartX = 0;
   private dragStartY = 0;
@@ -92,6 +96,8 @@ export class CanvasView {
   private onMouseMove: (e: MouseEvent) => void;
   private onMouseUp: (e: Event) => void;
   private onDblClick: (e: MouseEvent) => void;
+  private onClickCapture: (e: MouseEvent) => void;
+  private onDragStart: (e: DragEvent) => void;
 
   // Obsidian component for MarkdownRenderer (used in split modal context)
   private mdComponent: Component | null = null;
@@ -116,6 +122,8 @@ export class CanvasView {
     this.onMouseMove = this.handleMouseMove.bind(this);
     this.onMouseUp = this.handleMouseUp.bind(this);
     this.onDblClick = this.handleDblClick.bind(this);
+    this.onClickCapture = this.handleClickCapture.bind(this);
+    this.onDragStart = this.handleDragStart.bind(this);
   }
 
   /** Live-update canvas options (e.g. when user changes plugin settings) */
@@ -187,6 +195,20 @@ export class CanvasView {
     });
     setIcon(closeBtn, 'x');
     closeBtn.addEventListener('click', () => this.exitFullscreen());
+
+    // Open Obsidian internal links clicked inside fullscreen diagrams
+    this.fullscreenOverlay.addEventListener('click', (e) => {
+      const link = (e.target as Element | null)?.closest('.internal-link');
+      if (!link) return;
+      const linkText = link.getAttribute('href') ?? link.textContent?.trim();
+      if (!linkText || !this.options.onInternalLink) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      const newLeaf = Keymap.isModEvent(e);
+      this.exitFullscreen();
+      this.options.onInternalLink(linkText, newLeaf);
+    });
 
     // Click on backdrop to close
     this.fullscreenOverlay.addEventListener('click', (e) => {
@@ -570,6 +592,8 @@ export class CanvasView {
     this.viewport.addEventListener('wheel', this.onWheel, { passive: false });
     this.viewport.addEventListener('mousedown', this.onMouseDown);
     this.viewport.addEventListener('dblclick', this.onDblClick);
+    this.viewport.addEventListener('click', this.onClickCapture, true);
+    this.viewport.addEventListener('dragstart', this.onDragStart);
   }
 
   private detachDragListeners(): void {
@@ -604,6 +628,8 @@ export class CanvasView {
     this.viewport?.removeEventListener('wheel', this.onWheel);
     this.viewport?.removeEventListener('mousedown', this.onMouseDown);
     this.viewport?.removeEventListener('dblclick', this.onDblClick);
+    this.viewport?.removeEventListener('click', this.onClickCapture, true);
+    this.viewport?.removeEventListener('dragstart', this.onDragStart);
     this.mdComponent?.unload();
     this.mdComponent = null;
     this.hostBlock?.removeClass('mermaid-canvas-host');
@@ -694,9 +720,11 @@ export class CanvasView {
 
   private handleMouseDown(e: MouseEvent): void {
     if (e.button !== 0) return;
-    if ((e.target as HTMLElement).closest('.' + CLASSES.CONTROL_BTN)) return;
+    if ((e.target as Element | null)?.closest('.' + CLASSES.CONTROL_BTN)) return;
 
     this.dragging = true;
+    this.dragMoved = false;
+    this.suppressClick = false;
     this.dragStartX = e.clientX;
     this.dragStartY = e.clientY;
     this.dragStartTx = this.tx;
@@ -709,13 +737,17 @@ export class CanvasView {
     doc.addEventListener('mouseup', this.onMouseUp);
     doc.defaultView?.addEventListener('blur', this.onMouseUp);
 
-    e.preventDefault();
+    if (!(e.target as Element | null)?.closest('a, .internal-link, .external-link')) {
+      e.preventDefault();
+    }
   }
 
   private handleMouseMove(e: MouseEvent): void {
     if (!this.dragging) return;
     const dx = e.clientX - this.dragStartX;
     const dy = e.clientY - this.dragStartY;
+    if (!this.dragMoved && Math.hypot(dx, dy) < 3) return;
+    this.dragMoved = true;
     this.tx = this.dragStartTx + dx;
     this.ty = this.dragStartTy + dy;
     this.scheduleTransform();
@@ -723,9 +755,26 @@ export class CanvasView {
 
   private handleMouseUp(): void {
     if (!this.dragging) return;
+    if (this.dragMoved) {
+      this.suppressClick = true;
+      setTimeout(() => { this.suppressClick = false; }, 0);
+    }
     this.dragging = false;
+    this.dragMoved = false;
     this.wrapper?.classList.remove('dragging');
     this.detachDragListeners();
+  }
+
+  private handleClickCapture(e: MouseEvent): void {
+    if (!this.suppressClick) return;
+    this.suppressClick = false;
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+  }
+
+  private handleDragStart(e: DragEvent): void {
+    e.preventDefault();
   }
 
   // ─── Fit to canvas (two-phase read/write to eliminate layout thrashing) ───
