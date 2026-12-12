@@ -3,7 +3,7 @@
   "name": "Mermaid Canvas",
   "version": "0.2.0",
   "minAppVersion": "1.5.0",
-  "description": "Enhanced Mermaid diagram editor with adaptive canvas, smooth zoom/pan, split view, and fullscreen support.",
+  "description": "Interactive Mermaid canvas with zoom/pan, 7 themes, visual form editor, screenshot-to-Mermaid import, PNG/SVG export, and fullscreen.",
   "author": "cheney",
   "isDesktopOnly": false
 }
