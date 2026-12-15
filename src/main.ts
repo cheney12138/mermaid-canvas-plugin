@@ -124,6 +124,9 @@ export default class MermaidCanvasPlugin extends Plugin {
 
   private readonly MERMAID_SELECTORS = '.mermaid, .block-language-mermaid, .language-mermaid';
   private readonly LIVE_SELECTORS = '.mermaid, .block-language-mermaid, .cm-lang-mermaid';
+  // Keep recently virtualized off-screen CanvasViews alive so scroll-back is instant
+  // and preserves zoom/pan; prune only excess detached views beyond this cap.
+  private static readonly MAX_DETACHED_CACHE = 24;
 
   // Fast-path skip list for MutationObserver: inline formatting elements & SVG child shapes
   // can never be or contain a mermaid block container.
@@ -897,6 +900,10 @@ export default class MermaidCanvasPlugin extends Plugin {
   // ─── Cleanup ───────────────────────────────────────────────────
 
   disposeCanvasView(cv: CanvasView): void {
+    const target = cv.getTargetContainer();
+    if (this.containerToView.get(target) === cv) {
+      this.containerToView.delete(target);
+    }
     if (!this.canvasViews.has(cv)) return;
     this.canvasViews.delete(cv);
     cv.destroy();
@@ -906,15 +913,27 @@ export default class MermaidCanvasPlugin extends Plugin {
     if (this.cleanupTimer) return;
     this.cleanupTimer = setTimeout(() => {
       this.cleanupTimer = null;
-      this.cleanupDetached();
-    }, 500);
+      this.pruneExcessDetached();
+    }, 2000);
+  }
+
+  private pruneExcessDetached(): void {
+    const detached: CanvasView[] = [];
+    for (const cv of this.canvasViews) {
+      if (!cv.getWrapper()?.isConnected) {
+        detached.push(cv);
+      }
+    }
+    const excess = detached.length - MermaidCanvasPlugin.MAX_DETACHED_CACHE;
+    for (let i = 0; i < excess; i++) {
+      this.disposeCanvasView(detached[i]);
+    }
   }
 
   private cleanupDetached(): void {
     for (const cv of [...this.canvasViews]) {
       if (!cv.getWrapper()?.isConnected) {
-        this.canvasViews.delete(cv);
-        cv.destroy();
+        this.disposeCanvasView(cv);
       }
     }
   }
@@ -928,7 +947,9 @@ export default class MermaidCanvasPlugin extends Plugin {
       observer.disconnect();
     }
     this.viewObservers.clear();
-    for (const cv of this.canvasViews) cv.destroy();
+    for (const cv of [...this.canvasViews]) {
+      this.disposeCanvasView(cv);
+    }
     this.canvasViews.clear();
   }
 }

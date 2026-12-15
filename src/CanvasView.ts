@@ -48,6 +48,8 @@ export class CanvasView {
   // DOM
   private wrapper!: HTMLElement;
   private hostBlock: HTMLElement | null = null;
+  private wrappedContainer: HTMLElement | null = null;
+  private unwrappedSvgParent: HTMLElement | null = null;
   private header!: HTMLElement;
   private viewport!: HTMLElement;
   private content!: HTMLElement;
@@ -278,6 +280,7 @@ export class CanvasView {
 
   exitFullscreen(): void {
     this.clearFullscreenTimers();
+    if (!this.fullscreenOverlay) return;
     if (this.fullscreenKeyDown) {
       (this.fullscreenDoc ?? document).removeEventListener('keydown', this.fullscreenKeyDown);
       this.fullscreenKeyDown = null;
@@ -489,11 +492,14 @@ export class CanvasView {
       this.wrapper.closest<HTMLElement>('.block-language-mermaid');
     this.hostBlock?.addClass('mermaid-canvas-host');
 
+    this.wrappedContainer = mermaidContainer;
     mermaidContainer.addClass('mermaid-canvas-source-hidden');
     if (mermaidContainer.tagName === 'PRE' && this.svgEl) {
+      this.unwrappedSvgParent = this.svgEl.parentElement;
       this.content.appendChild(this.svgEl);
       this.content.appendChild(mermaidContainer);
     } else {
+      this.unwrappedSvgParent = null;
       this.content.appendChild(mermaidContainer);
     }
 
@@ -615,8 +621,9 @@ export class CanvasView {
     }
   }
 
-  /** Remove all event listeners and observers */
+  /** Remove all event listeners and observers, restoring wrapped Mermaid DOM intact */
   destroy(): void {
+    const restoreParent = this.fullscreenOriginalParent ?? this.wrapper?.parentNode ?? null;
     this.exitFullscreen();
     this.clearFullscreenTimers();
     this.disconnectVisibilityObservers();
@@ -634,6 +641,27 @@ export class CanvasView {
     this.mdComponent = null;
     this.hostBlock?.removeClass('mermaid-canvas-host');
     this.hostBlock = null;
+
+    // Losslessly unwrap Obsidian's original mermaid container before removing our wrapper
+    // so virtualized/cached sections (or plugin unload) never lose their diagram.
+    const wrapped = this.wrappedContainer;
+    const svgParent = this.unwrappedSvgParent;
+    this.wrappedContainer = null;
+    this.unwrappedSvgParent = null;
+
+    if (wrapped) {
+      wrapped.removeClass('mermaid-canvas-source-hidden');
+      if (svgParent && this.svgEl && this.svgEl.parentNode === this.content) {
+        svgParent.appendChild(this.svgEl);
+      }
+      const wrapperParent = this.wrapper?.parentNode;
+      if (wrapperParent) {
+        wrapperParent.insertBefore(wrapped, this.wrapper);
+      } else if (restoreParent) {
+        restoreParent.appendChild(wrapped);
+      }
+    }
+
     this.wrapper?.remove();
   }
 
@@ -1135,5 +1163,8 @@ export class CanvasView {
   }
   getWrapper(): HTMLElement {
     return this.wrapper;
+  }
+  getTargetContainer(): HTMLElement {
+    return this.container;
   }
 }
