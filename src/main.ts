@@ -87,9 +87,11 @@ class MermaidBlockChild extends MarkdownRenderChild {
         if (this.meta.sourceCode && !existing.getSourceCode()) {
           existing.setSourceCode(this.meta.sourceCode);
           existing.getWrapper()?.setAttribute('data-mermaid-src', this.meta.sourceCode);
+          existing.getTargetContainer().setAttribute('data-mermaid-src', this.meta.sourceCode);
         }
         if (this.meta.lineStart !== undefined) {
           existing.getWrapper()?.setAttribute('data-mermaid-line', String(this.meta.lineStart));
+          existing.getTargetContainer().setAttribute('data-mermaid-line', String(this.meta.lineStart));
         }
         this.ownedViews.add(existing);
         continue;
@@ -493,12 +495,22 @@ export default class MermaidCanvasPlugin extends Plugin {
         if (!cv.mount(svg, true)) continue;
 
         const wrapper = cv.getWrapper();
-        if (meta?.sourceCode) {
-          cv.setSourceCode(meta.sourceCode);
-          wrapper.setAttribute('data-mermaid-src', meta.sourceCode);
+        const existingSrc = meta?.sourceCode || target.getAttribute('data-mermaid-src') || '';
+        if (existingSrc) {
+          cv.setSourceCode(existingSrc);
+          wrapper.setAttribute('data-mermaid-src', existingSrc);
+          target.setAttribute('data-mermaid-src', existingSrc);
         }
-        if (lineStart !== undefined && !Number.isNaN(lineStart)) {
-          wrapper.setAttribute('data-mermaid-line', String(lineStart));
+        const existingLine = lineStart !== undefined && !Number.isNaN(lineStart)
+          ? lineStart
+          : (() => {
+              const saved = target.getAttribute('data-mermaid-line');
+              const parsed = saved != null ? parseInt(saved, 10) : NaN;
+              return Number.isNaN(parsed) ? undefined : parsed;
+            })();
+        if (existingLine !== undefined) {
+          wrapper.setAttribute('data-mermaid-line', String(existingLine));
+          target.setAttribute('data-mermaid-line', String(existingLine));
         }
 
         cv.setOnDelete(() => {
@@ -552,7 +564,7 @@ export default class MermaidCanvasPlugin extends Plugin {
     const codeLines: string[] = [];
 
     for (let i = start; i <= end; i++) {
-      const stripped = lines[i].replace(/^(?:\s*>\s*)+/, '');
+      const stripped = lines[i].replace(/\r$/, '').replace(/^(?:\s*>\s*)+/, '');
       if (!inBlock) {
         const m = stripped.match(/^\s*(`{3,}|~{3,})\s*mermaid\b/i);
         if (m) {
@@ -654,17 +666,30 @@ export default class MermaidCanvasPlugin extends Plugin {
       }
     }
 
-    // 2. CodeMirror 6 exact document offset (Live Preview — immune to virtualization)
-    if (view?.editor) {
-      const cm = (view.editor as unknown as { cm?: { posAtDOM?: (node: Node) => number } }).cm;
+    // 2. CodeMirror 6 exact document offset / line (Live Preview — immune to virtualization)
+    if (view?.editor && el.closest('.cm-content')) {
+      const cm = (view.editor as unknown as {
+        cm?: {
+          posAtDOM?: (node: Node) => number;
+          state?: { doc?: { lineAt?: (pos: number) => { number: number } } };
+        };
+      }).cm;
       if (cm && typeof cm.posAtDOM === 'function') {
         try {
-          const anchor = el.closest<HTMLElement>('.cm-embed-block') ?? el;
+          const anchor =
+            el.closest<HTMLElement>('.cm-embed-block, .cm-preview-code-block') ?? el;
           const pos = cm.posAtDOM(anchor);
           const byPos = blocks.find((b) => pos >= b.startOffset - 2 && pos <= b.endOffset + 2);
           if (byPos) return byPos;
+
+          const lineObj = cm.state?.doc?.lineAt?.(pos);
+          if (lineObj) {
+            const line0 = lineObj.number - 1;
+            const byCmLine = blocks.find((b) => line0 >= b.startLine - 2 && line0 <= b.endLine + 2);
+            if (byCmLine) return byCmLine;
+          }
         } catch {
-          // Node is not inside CM6 DOM (e.g. Reading View)
+          // Node is not inside CM6 DOM
         }
       }
     }
@@ -676,8 +701,17 @@ export default class MermaidCanvasPlugin extends Plugin {
       if (matches.length === 1) return matches[0];
     }
 
-    // 4. DOM index fallback within the current view (counts both wrapped and unwrapped blocks)
-    const root = view?.contentEl ?? el.ownerDocument.body;
+    // 3.5. Rendered SVG text fingerprint match (immune to virtualization & dual-mode DOM)
+    if (blocks.length > 1) {
+      const bySvg = this.matchBlockBySvgText(el, blocks);
+      if (bySvg) return bySvg;
+    }
+
+    // 4. DOM index fallback scoped to the active mode pane (never mix Source & Reading subtrees)
+    const root =
+      el.closest<HTMLElement>('.markdown-preview-view, .markdown-source-view') ??
+      view?.contentEl ??
+      el.ownerDocument.body;
     const allRoots = [
       ...root.querySelectorAll<HTMLElement>(
         `.${CLASSES.CANVAS_WRAPPER}, ${this.LIVE_SELECTORS}`,
@@ -687,14 +721,59 @@ export default class MermaidCanvasPlugin extends Plugin {
         !node.closest('.' + CLASSES.SPLIT_MODAL) &&
         !node.parentElement?.closest(`.${CLASSES.CANVAS_WRAPPER}, ${this.LIVE_SELECTORS}`),
     );
-    const targetRoot =
-      el.closest<HTMLElement>(`.${CLASSES.CANVAS_WRAPPER}`) ??
-      el.closest<HTMLElement>(this.LIVE_SELECTORS) ??
-      el;
-    const idx = allRoots.indexOf(targetRoot);
+    const idx = allRoots.findIndex((r) => r === el || r.contains(el) || el.contains(r));
     if (idx >= 0 && idx < blocks.length) return blocks[idx];
 
     return blocks.length === 1 ? blocks[0] : null;
+  }
+
+  /**
+   * Match a diagram element to its Markdown source block using visible labels
+   * rendered inside its <svg>. Used when line/CM6 offsets are unavailable.
+   */
+  private matchBlockBySvgText(
+    el: HTMLElement,
+    blocks: MermaidBlockMatch[],
+  ): MermaidBlockMatch | null {
+    const scope = el.closest<HTMLElement>(`.${CLASSES.CANVAS_WRAPPER}`) ?? el;
+    const svg =
+      scope.querySelector<SVGSVGElement>(`.${CLASSES.CANVAS_CONTENT} svg:not(.svg-icon)`) ??
+      this.findMermaidSvg(scope);
+    if (!svg) return null;
+
+    const snippets = new Set<string>();
+    const labelNodes = svg.querySelectorAll(
+      'text, tspan, .nodeLabel, .edgeLabel, .cluster-label, .messageText, .noteText, .titleText, .pieTitleText',
+    );
+    for (let i = 0; i < labelNodes.length; i++) {
+      const raw = (labelNodes[i].textContent ?? '').replace(/\s+/g, ' ').trim();
+      // Skip pure numbers (e.g. autonumber badges) and 1-char noise
+      if (raw.length < 2 || /^\d+$/.test(raw)) continue;
+      snippets.add(raw);
+      if (snippets.size >= 40) break;
+    }
+    if (snippets.size === 0) return null;
+
+    const normBlocks = blocks.map((b) => b.code.replace(/<br\s*\/?>/gi, ' ').replace(/\s+/g, ' '));
+    let bestIdx = -1;
+    let bestScore = 0;
+    let tied = false;
+
+    for (let i = 0; i < normBlocks.length; i++) {
+      let score = 0;
+      for (const s of snippets) {
+        if (normBlocks[i].includes(s)) score += Math.min(s.length, 24);
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+        tied = false;
+      } else if (score > 0 && score === bestScore) {
+        tied = true;
+      }
+    }
+
+    return bestIdx >= 0 && bestScore > 0 && !tied ? blocks[bestIdx] : null;
   }
 
   private readElementAttr(el: HTMLElement, attr: string): string | null {
@@ -707,8 +786,11 @@ export default class MermaidCanvasPlugin extends Plugin {
   }
 
   private async readTextForView(view: MarkdownView | null, sourcePath: string): Promise<string> {
-    if (view?.editor && (!sourcePath || view.file?.path === sourcePath)) {
-      return view.editor.getValue();
+    if (view && (!sourcePath || view.file?.path === sourcePath)) {
+      const editorVal = view.editor?.getValue?.();
+      if (editorVal) return editorVal;
+      const viewData = typeof view.getViewData === 'function' ? view.getViewData() : '';
+      if (viewData) return viewData;
     }
     const path = sourcePath || view?.file?.path || '';
     if (!path) return '';
@@ -761,7 +843,10 @@ export default class MermaidCanvasPlugin extends Plugin {
 
   private async openEditForElement(anchorEl: HTMLElement, fallbackSourcePath: string): Promise<void> {
     const view = this.findViewForElement(anchorEl);
-    const sourcePath = view?.file?.path ?? fallbackSourcePath;
+    const inEmbed = !!anchorEl.closest('.internal-embed');
+    const sourcePath = (inEmbed && fallbackSourcePath)
+      ? fallbackSourcePath
+      : (view?.file?.path ?? fallbackSourcePath);
     const text = await this.readTextForView(view, sourcePath);
     const match = text ? this.resolveBlockMatch(anchorEl, text, view) : null;
     const srcCode =
@@ -833,9 +918,10 @@ export default class MermaidCanvasPlugin extends Plugin {
   ): Promise<void> {
     const targetView = view ?? this.app.workspace.getActiveViewOfType(MarkdownView);
     const inReadingMode = !!anchorEl.closest('.markdown-preview-view');
+    const inEmbed = !!anchorEl.closest('.internal-embed');
 
     // Prefer editor.replaceRange in Live Preview / Source Mode (preserves undo stack)
-    if (targetView?.editor && !inReadingMode && (!sourcePath || targetView.file?.path === sourcePath)) {
+    if (targetView?.editor && !inReadingMode && !inEmbed && (!sourcePath || targetView.file?.path === sourcePath)) {
       const editor = targetView.editor;
       const currentText = editor.getValue();
       const liveMatch =
